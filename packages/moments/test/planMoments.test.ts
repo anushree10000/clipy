@@ -369,3 +369,95 @@ describe("long typing sessions", () => {
     expect(pairs.some((d) => kept.has(d))).toBe(true);
   });
 });
+
+describe("boundInteractions on random captures", () => {
+  // Seeded, so a failure always comes back with the same input. Same
+  // generator as "holds the limit across many random silence layouts" in
+  // transcribe's chunking.test.ts.
+  type Event = LocalMomentInput["interactions"][number];
+  const CONTROL = new Set([59, 62]);
+  const isControl = (e: Event) => (e.kind === "key_down" || e.kind === "key_up") && CONTROL.has(e.key_code ?? -1);
+  const isEdge = (e: Event) => ["down", "up", "key_down", "key_up", "annotation"].includes(e.kind);
+
+  function randomCapture(rnd: () => number): Event[] {
+    const events: Event[] = [];
+    const count = Math.floor(rnd() * 600);
+    // A mix weighted towards moves, like a real take, with some captures
+    // that are mostly keys or mostly Control holds so edge thinning runs.
+    const style = rnd();
+    let t = 0;
+    while (events.length < count) {
+      t += Math.floor(rnd() * 80); // ties happen: several events in one millisecond
+      const r = rnd();
+      const x = Math.floor(rnd() * 1000);
+      if (r < (style < 0.5 ? 0.6 : 0.15)) {
+        events.push({ kind: "move", time_ms: t, x, y: 200 });
+      } else if (r < 0.7) {
+        events.push({ kind: "scroll", time_ms: t, x, y: 200 });
+      } else if (r < 0.8) {
+        const button = Math.floor(rnd() * 3);
+        events.push({ kind: "down", time_ms: t, x, y: 200, button }, { kind: "up", time_ms: t + 20, x, y: 200, button });
+      } else if (r < 0.9) {
+        // Letters, modifiers (54..63, including Control 59 and 62) and keys left down.
+        const code = rnd() < 0.3 ? 54 + Math.floor(rnd() * 10) : Math.floor(rnd() * 50);
+        events.push({ kind: "key_down", time_ms: t, key_code: code });
+        if (rnd() < 0.9) events.push({ kind: "key_up", time_ms: t + Math.floor(rnd() * 900), key_code: code });
+      } else if (r < 0.95 || style > 0.85) {
+        const code = rnd() < 0.5 ? 59 : 62;
+        events.push({ kind: "key_down", time_ms: t, key_code: code }, { kind: "key_up", time_ms: t + Math.floor(rnd() * 2000), key_code: code });
+      } else {
+        events.push({ kind: "annotation", time_ms: t, active: rnd() < 0.5 });
+      }
+    }
+    return events;
+  }
+
+  it("keeps order and the limit, and spreads what it thins, across many random captures", () => {
+    let seed = 11;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    const started = Date.now();
+    for (let run = 0; run < 500; run++) {
+      const events = randomCapture(rnd);
+      const limit = 1 + Math.floor(rnd() * 300);
+      const bounded = boundInteractions(events, limit);
+      const where = `run ${run} (${events.length} events, limit ${limit})`;
+
+      // Under the limit the very same array comes back.
+      if (events.length <= limit) {
+        expect(bounded, where).toBe(events);
+        continue;
+      }
+
+      // Never more than the limit; and when there are enough scrolls and
+      // moves to fill it, exactly the limit (nothing is lost to duplicates).
+      expect(bounded.length, where).toBeLessThanOrEqual(limit);
+      const others = events.filter((e) => !isEdge(e));
+      if (others.length >= limit) expect(bounded.length, where).toBe(limit);
+
+      // Original order: a strictly increasing subsequence of the input.
+      const at = bounded.map((e) => events.indexOf(e));
+      expect(at.every((i, k) => i >= 0 && (k === 0 || i > at[k - 1])), where).toBe(true);
+
+      // Every Control key event and annotation survives when they alone fit.
+      const vital = events.filter((e) => isControl(e) || e.kind === "annotation");
+      if (vital.length <= limit) {
+        const kept = new Set(bounded);
+        expect(vital.every((e) => kept.has(e)), where).toBe(true);
+      }
+
+      // Pointer moves and scrolls are thinned evenly, not cut off at one end:
+      // no gap between kept ones is wider than an even split allows.
+      for (const kind of ["move", "scroll"] as const) {
+        const all = events.map((e, i) => (e.kind === kind ? i : -1)).filter((i) => i >= 0);
+        const kept = at.filter((i) => events[i].kind === kind);
+        if (kept.length < 2 || kept.length === all.length) continue;
+        const step = Math.ceil(all.length / kept.length);
+        const pos = kept.map((i) => all.indexOf(i));
+        expect(pos[0], where).toBe(0);
+        expect(all.length - 1 - pos[pos.length - 1], where).toBeLessThan(step);
+        for (let k = 1; k < pos.length; k++) expect(pos[k] - pos[k - 1], where).toBeLessThanOrEqual(step);
+      }
+    }
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+});

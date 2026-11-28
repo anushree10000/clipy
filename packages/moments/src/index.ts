@@ -93,7 +93,10 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
   const at = (i: number) => events[i] as EdgeEvent;
   const time = (i: number) => (typeof at(i).time_ms === "number" ? (at(i).time_ms as number) : 0);
   const ordered = [...edges].sort((a, b) => time(a) - time(b) || a - b);
+  // Control and annotation events come first: they are the flares and pen
+  // sessions themselves. Chord keys come next: they only tell a flare from a chord.
   const kept: number[] = [];
+  const chords: number[] = [];
   const units: number[][] = [];
   const openKeys = new Map<unknown, number[]>();
   const openButtons = new Map<unknown, number[]>();
@@ -107,7 +110,7 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
       kept.push(i);
       held = e.kind === "key_down" ? held + 1 : 0;
     } else if (e.kind === "key_down" && held > 0 && typeof code === "number" && !isModifierKeycode(code)) {
-      kept.push(i);
+      chords.push(i);
     } else if (e.kind === "key_down" || e.kind === "down") {
       const open = e.kind === "key_down" ? openKeys : openButtons;
       const id = e.kind === "key_down" ? code : e.button;
@@ -125,6 +128,8 @@ function thinEdges<T>(events: readonly T[], edges: number[], budget: number): nu
     }
   }
   if (kept.length >= budget) return evenly(kept, budget);
+  if (kept.length + chords.length >= budget) return [...kept, ...evenly(chords, budget - kept.length)];
+  kept.push(...chords);
   const room = budget - kept.length;
   const size = (list: number[][]) => list.reduce((n, u) => n + u.length, 0);
   let count = Math.min(units.length, room);
